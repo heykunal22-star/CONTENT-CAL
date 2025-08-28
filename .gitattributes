@@ -1,402 +1,346 @@
-// FILE: package.json
-{
-  "name": "content-calendar-mvp",
-  "version": "1.0.0",
-  "main": "server.js",
-  "scripts": {
-    "start": "node server.js"
-  },
-  "dependencies": {
-    "cors": "^2.8.5",
-    "express": "^4.18.2",
-    "multer": "^1.4.5-lts.1",
-    "openai": "^4.5.0",
-    "sqlite3": "^5.1.6",
-    "body-parser": "^1.20.2"
-  }
-}
-
-// -----------------------------
-// FILE: server.js
-const express = require('express');
-const cors = require('cors');
-const bodyParser = require('body-parser');
-const multer = require('multer');
-const path = require('path');
-const fs = require('fs');
-const sqlite3 = require('sqlite3').verbose();
-
-// optional OpenAI
-let openaiClient = null;
-if (process.env.OPENAI_API_KEY) {
-  try {
-    const OpenAI = require('openai').default;
-    openaiClient = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
-    console.log('OpenAI enabled');
-  } catch (e) {
-    console.warn('OpenAI module not available or failed to initialize. Falling back to local generator.');
-  }
-}
-
-const app = express();
-app.use(cors());
-app.use(bodyParser.json());
-app.use(express.static(path.join(__dirname, 'public')));
-
-// make uploads dir
-const UPLOAD_DIR = path.join(__dirname, 'uploads');
-if (!fs.existsSync(UPLOAD_DIR)) fs.mkdirSync(UPLOAD_DIR);
-
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => cb(null, UPLOAD_DIR),
-  filename: (req, file, cb) => cb(null, Date.now() + '-' + file.originalname.replace(/\s+/g, '_'))
-});
-const upload = multer({ storage });
-
-// sqlite DB
-const DB_FILE = path.join(__dirname, 'data.db');
-const db = new sqlite3.Database(DB_FILE);
-
-function initDb() {
-  db.serialize(() => {
-    db.run(`CREATE TABLE IF NOT EXISTS users(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      name TEXT, job_title TEXT, domain TEXT, goal TEXT, voice TEXT, thought_process TEXT, created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    )`);
-
-    db.run(`CREATE TABLE IF NOT EXISTS topics(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      user_id INTEGER,
-      title TEXT,
-      content TEXT,
-      platform TEXT,
-      scheduled_date TEXT,
-      status TEXT DEFAULT 'draft',
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    )`);
-
-    db.run(`CREATE TABLE IF NOT EXISTS posts(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      topic_id INTEGER,
-      platform TEXT,
-      content TEXT,
-      media_path TEXT,
-      scheduled_at TEXT,
-      posted_at TEXT,
-      provider_post_id TEXT
-    )`);
-
-    db.run(`CREATE TABLE IF NOT EXISTS media(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      user_id INTEGER,
-      path TEXT,
-      uploaded_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    )`);
-  });
-}
-initDb();
-
-// API: onboard
-app.post('/api/onboard', (req, res) => {
-  const { name, job_title, domain, goal, voice, thought_process } = req.body;
-  db.run(
-    `INSERT INTO users(name, job_title, domain, goal, voice, thought_process) VALUES(?,?,?,?,?,?)`,
-    [name, job_title, domain, goal, voice, thought_process],
-    function (err) {
-      if (err) return res.status(500).json({ error: err.message });
-      res.json({ user_id: this.lastID });
-    }
-  );
-});
-
-// Helper local generator
-function localGenerateTopics(user, frequency, platform, startDate) {
-  // frequency: number of posts total (simple mapping)
-  const topics = [];
-  for (let i = 0; i < frequency; i++) {
-    const day = new Date(startDate);
-    day.setDate(day.getDate() + i);
-    const title = `${user.domain} insight #${i + 1}: ${['Tip','Trend','Case study','Myth'][i % 4]}`;
-    const content = `${user.name} (${user.job_title}) shares: a short ${user.domain} post idea focused on ${user.goal}. Voice: ${user.voice}. Thought: ${user.thought_process ? user.thought_process.slice(0,120) : ''}`;
-    topics.push({ title, content, platform, scheduled_date: day.toISOString().slice(0,10) });
-  }
-  return topics;
-}
-
-// API: generate (uses OpenAI if available, else local generator)
-app.post('/api/generate', async (req, res) => {
-  const { user_id, frequency = 3, platform = 'linkedin', start_date } = req.body;
-  if (!user_id) return res.status(400).json({ error: 'user_id required' });
-
-  db.get('SELECT * FROM users WHERE id = ?', [user_id], async (err, user) => {
-    if (err) return res.status(500).json({ error: err.message });
-    if (!user) return res.status(404).json({ error: 'user not found' });
-
-    const startDate = start_date || new Date().toISOString().slice(0,10);
-
-    if (openaiClient) {
-      try {
-        const messages = [
-          { role: 'system', content: 'You are a helpful social media content generator.' },
-          { role: 'user', content: `Create ${frequency} ${platform}-style post topics and short drafts for a user with these details:\nName: ${user.name}\nJob: ${user.job_title}\nDomain: ${user.domain}\nGoal: ${user.goal}\nVoice: ${user.voice}\nThought: ${user.thought_process}\nStart date: ${startDate}` }
-        ];
-        const resp = await openaiClient.chat.completions.create({
-          model: 'gpt-4o-mini',
-          messages,
-          max_tokens: 800
-        });
-        const text = resp.choices[0].message.content;
-        // naive parse: expect JSON array, otherwise return as single topic
-        let parsed;
-        try { parsed = JSON.parse(text); } catch (e) { parsed = [{ title: 'AI result', content: text, platform, scheduled_date: startDate }]; }
-        // save topics
-        const stmt = db.prepare(`INSERT INTO topics(user_id, title, content, platform, scheduled_date) VALUES(?,?,?,?,?)`);
-        parsed.forEach(t => stmt.run([user_id, t.title || t.title, t.content || t.content, platform, t.scheduled_date || startDate]));
-        stmt.finalize(() => res.json({ topics: parsed }));
-      } catch (e) {
-        console.error('OpenAI failed:', e.message);
-        // fallback
-        const topics = localGenerateTopics(user, frequency, platform, startDate);
-        const stmt = db.prepare(`INSERT INTO topics(user_id, title, content, platform, scheduled_date) VALUES(?,?,?,?,?)`);
-        topics.forEach(t => stmt.run([user_id, t.title, t.content, platform, t.scheduled_date]));
-        stmt.finalize(() => res.json({ topics }));
-      }
-    } else {
-      const topics = localGenerateTopics(user, frequency, platform, startDate);
-      const stmt = db.prepare(`INSERT INTO topics(user_id, title, content, platform, scheduled_date) VALUES(?,?,?,?,?)`);
-      topics.forEach(t => stmt.run([user_id, t.title, t.content, platform, t.scheduled_date]));
-      stmt.finalize(() => res.json({ topics }));
-    }
-  });
-});
-
-// list topics for user
-app.get('/api/topics', (req, res) => {
-  const user_id = req.query.user_id;
-  if (!user_id) return res.status(400).json({ error: 'user_id required' });
-  db.all('SELECT * FROM topics WHERE user_id = ? ORDER BY scheduled_date', [user_id], (err, rows) => {
-    if (err) return res.status(500).json({ error: err.message });
-    res.json({ topics: rows });
-  });
-});
-
-// save post (edit)
-app.post('/api/posts', (req, res) => {
-  const { topic_id, platform, content, media_path, scheduled_at } = req.body;
-  db.run(`INSERT INTO posts(topic_id, platform, content, media_path, scheduled_at) VALUES(?,?,?,?,?)`, [topic_id, platform, content, media_path, scheduled_at], function (err) {
-    if (err) return res.status(500).json({ error: err.message });
-    res.json({ post_id: this.lastID });
-  });
-});
-
-// upload media
-app.post('/api/upload', upload.single('file'), (req, res) => {
-  const user_id = req.body.user_id || null;
-  if (!req.file) return res.status(400).json({ error: 'no file' });
-  const p = req.file.path;
-  db.run('INSERT INTO media(user_id, path) VALUES(?,?)', [user_id, p], function (err) {
-    if (err) return res.status(500).json({ error: err.message });
-    res.json({ media_id: this.lastID, path: p, url: '/uploads/' + path.basename(p) });
-  });
-});
-
-// serve uploads
-app.use('/uploads', express.static(UPLOAD_DIR));
-
-// publish (simulate)
-app.post('/api/publish', (req, res) => {
-  const { post_id } = req.body;
-  if (!post_id) return res.status(400).json({ error: 'post_id required' });
-  const now = new Date().toISOString();
-  db.run('UPDATE posts SET posted_at = ? WHERE id = ?', [now, post_id], function (err) {
-    if (err) return res.status(500).json({ error: err.message });
-    res.json({ ok: true, posted_at: now });
-  });
-});
-
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log('Server listening on', PORT));
-
-// -----------------------------
-// FILE: public/index.html
+<!-- Save as public/index.html (single-file frontend) -->
 <!doctype html>
-<html>
+<html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Content Calendar MVP</title>
-  <link rel="stylesheet" href="/style.css" />
+  <title>Content Calendar — MVP (Single File)</title>
+  <style>
+    :root { --bg:#f7f7fb; --card:#fff; --muted:#666; --accent:#2563eb }
+    *{box-sizing:border-box}
+    body { font-family: Inter, Roboto, Arial, sans-serif; background:var(--bg); color:#111; margin:0; padding:24px; }
+    .wrap { max-width:1000px; margin:0 auto; }
+    header { display:flex; justify-content:space-between; align-items:center; gap:12px; }
+    h1 { margin:0 0 6px 0; font-size:20px }
+    p.lead { margin:0 0 18px 0; color:var(--muted) }
+
+    .card { background:var(--card); padding:14px; border-radius:12px; box-shadow:0 6px 20px rgba(2,6,23,0.06); margin-bottom:16px; }
+    form input, form textarea, select, input[type="date"], input[type="number"] { width:100%; padding:10px 12px; margin-top:8px; margin-bottom:12px; border-radius:8px; border:1px solid #e6e9ef; font-size:14px; }
+    label.inline { display:flex; gap:8px; align-items:center; }
+    .row { display:flex; gap:12px; flex-wrap:wrap; }
+    .col { flex:1; min-width:240px; }
+
+    button { background:var(--accent); color:white; padding:10px 14px; border-radius:10px; border:0; cursor:pointer; font-weight:600; }
+    button.ghost { background:transparent; color:var(--accent); border:1px solid #e6e9ef; }
+    .small { font-size:13px; padding:8px 10px; border-radius:8px; }
+    #topicsList .topic { border:1px solid #eef2ff; padding:12px; border-radius:10px; margin-bottom:10px; background:linear-gradient(180deg,#fff,#fbfdff); }
+    .topic h3 { margin:0 0 6px 0; font-size:15px }
+    .topic .meta { color:var(--muted); font-size:13px; margin-bottom:10px }
+    textarea.postBody { width:100%; min-height:90px; padding:10px; border-radius:8px; border:1px solid #e6e9ef; font-family:inherit; font-size:14px; resize:vertical; }
+
+    .controls { display:flex; gap:8px; margin-top:8px; flex-wrap:wrap; }
+    .uploader { display:inline-block; }
+    .status { color:var(--muted); font-size:13px; margin-top:8px; }
+    .muted { color:var(--muted) }
+
+    @media (max-width:640px){ .row { flex-direction:column } }
+  </style>
 </head>
 <body>
-  <div class="container">
-    <h1>Content Calendar — MVP</h1>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>Content Calendar — MVP</h1>
+        <p class="lead">Quick onboarding → AI topic generation (or local fallback) → edit, upload image, and publish (simulated).</p>
+      </div>
+      <div id="rightPanel" style="text-align:right">
+        <div id="userIdBox" style="display:none">
+          <div class="muted">User ID</div>
+          <div id="userId" style="font-weight:700"></div>
+        </div>
+      </div>
+    </header>
 
-    <section id="onboard">
-      <h2>1 — Quick profile</h2>
-      <form id="onboardForm">
-        <input name="name" placeholder="Your name" required />
-        <input name="job_title" placeholder="Job title" />
-        <input name="domain" placeholder="Domain (e.g. marketing, finance)" />
-        <input name="goal" placeholder="Goal (brand awareness, leads)" />
-        <input name="voice" placeholder="Voice (helpful, playful)" />
-        <textarea name="thought_process" placeholder="Briefly: your thought process / POV"></textarea>
-        <button type="submit">Save profile</button>
+    <section class="card" id="onboardCard">
+      <h2 style="margin-top:0">1 — Quick profile</h2>
+      <form id="onboardForm" autocomplete="off">
+        <div class="row">
+          <div class="col">
+            <label>Full name
+              <input name="name" placeholder="Your name (e.g. Sonal Patel)" required />
+            </label>
+            <label>Job title
+              <input name="job_title" placeholder="Product Manager, Marketer, Analyst..." />
+            </label>
+          </div>
+          <div class="col">
+            <label>Domain
+              <input name="domain" placeholder="AI, Finance, Marketing, HR..." />
+            </label>
+            <label>Goal
+              <input name="goal" placeholder="Thought leadership, leads, hiring..." />
+            </label>
+          </div>
+        </div>
+        <label>Voice / Tone
+          <input name="voice" placeholder="Helpful, Playful, Technical, Friendly..." />
+        </label>
+        <label>Thought process (short)
+          <textarea name="thought_process" placeholder="How you think about topics, 1-2 lines"></textarea>
+        </label>
+        <div style="display:flex; gap:8px; align-items:center">
+          <button type="submit">Save profile</button>
+          <button type="button" class="ghost" id="clearProfile">Clear</button>
+          <div class="status" id="onboardStatus"></div>
+        </div>
       </form>
-      <div id="userIdBox" style="display:none">Your user id: <span id="userId"></span></div>
     </section>
 
-    <section id="generate" style="display:none">
-      <h2>2 — Generate topics & drafts</h2>
-      <label>Frequency (number of posts): <input id="freq" type="number" value="3" min="1" /></label>
-      <label>Platform: 
-        <select id="platform">
-          <option>linkedin</option>
-          <option>x</option>
-          <option>instagram</option>
-        </select>
-      </label>
-      <label>Start date: <input id="startDate" type="date" /></label>
-      <button id="genBtn">Generate</button>
+    <section class="card" id="generateCard" style="display:none">
+      <h2 style="margin-top:0">2 — Generate topics & drafts</h2>
+      <div class="row" style="align-items:end">
+        <div class="col">
+          <label>Frequency (number of posts)
+            <input id="freq" type="number" value="3" min="1" />
+          </label>
+        </div>
+        <div class="col">
+          <label>Platform
+            <select id="platform">
+              <option value="linkedin">LinkedIn</option>
+              <option value="x">X (Twitter)</option>
+              <option value="instagram">Instagram</option>
+            </select>
+          </label>
+        </div>
+        <div class="col">
+          <label>Start date
+            <input id="startDate" type="date" />
+          </label>
+        </div>
+        <div style="min-width:160px">
+          <button id="genBtn" class="small">Generate topics</button>
+        </div>
+      </div>
+      <div class="status" id="generateStatus"></div>
     </section>
 
-    <section id="calendar" style="display:none">
-      <h2>3 — Calendar / Drafts</h2>
-      <div id="topicsList"></div>
+    <section class="card" id="calendarCard" style="display:none">
+      <h2 style="margin-top:0">3 — Calendar / Drafts</h2>
+      <div id="topicsList"><em class="muted">No topics yet. Generate some above.</em></div>
+      <div style="margin-top:10px" class="muted"><small>Tip: Click Save as Post to persist a draft. Upload an image to attach to a post. Publish is simulated and will mark the post as posted in the backend.</small></div>
     </section>
-
   </div>
-  <script src="/app.js"></script>
+
+  <script>
+    // Single-file frontend JS (works with the server's /api endpoints)
+    (function(){
+      const onboardForm = document.getElementById('onboardForm');
+      const onboardStatus = document.getElementById('onboardStatus');
+      const userIdBox = document.getElementById('userIdBox');
+      const userIdSpan = document.getElementById('userId');
+      const generateCard = document.getElementById('generateCard');
+      const calendarCard = document.getElementById('calendarCard');
+      const genBtn = document.getElementById('genBtn');
+      const freqInput = document.getElementById('freq');
+      const platformSelect = document.getElementById('platform');
+      const startDateInput = document.getElementById('startDate');
+      const topicsList = document.getElementById('topicsList');
+      const generateStatus = document.getElementById('generateStatus');
+      const clearProfileBtn = document.getElementById('clearProfile');
+
+      // init start date to today
+      const isoToday = new Date().toISOString().slice(0,10);
+      startDateInput.value = isoToday;
+
+      let USER_ID = localStorage.getItem('mvp_user_id');
+      if (USER_ID) {
+        showUser(USER_ID);
+        generateCard.style.display = 'block';
+        calendarCard.style.display = 'block';
+        loadTopics();
+      }
+
+      function showUser(id){
+        userIdSpan.textContent = id;
+        userIdBox.style.display = 'block';
+      }
+      function hideUser(){
+        userIdSpan.textContent = '';
+        userIdBox.style.display = 'none';
+      }
+
+      clearProfileBtn.addEventListener('click', ()=>{
+        localStorage.removeItem('mvp_user_id');
+        USER_ID = null;
+        hideUser();
+        generateCard.style.display = 'none';
+        calendarCard.style.display = 'none';
+        topicsList.innerHTML = '<em class="muted">No topics yet. Generate some above.</em>';
+      });
+
+      onboardForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        onboardStatus.textContent = '';
+        const data = Object.fromEntries(new FormData(onboardForm).entries());
+        try {
+          const res = await fetch('/api/onboard', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data)
+          });
+          const j = await res.json();
+          if (!res.ok) throw new Error(j.error || 'Failed');
+          USER_ID = j.user_id;
+          localStorage.setItem('mvp_user_id', USER_ID);
+          showUser(USER_ID);
+          generateCard.style.display = 'block';
+          calendarCard.style.display = 'block';
+          onboardStatus.textContent = 'Saved profile';
+          setTimeout(()=> onboardStatus.textContent = '', 2000);
+          loadTopics();
+        } catch (err) {
+          onboardStatus.textContent = 'Error saving profile: ' + err.message;
+        }
+      });
+
+      genBtn.addEventListener('click', async () => {
+        if (!USER_ID) return alert('Save your profile first.');
+        const payload = {
+          user_id: USER_ID,
+          frequency: parseInt(freqInput.value || '3', 10),
+          platform: platformSelect.value,
+          start_date: startDateInput.value || undefined
+        };
+        genBtn.disabled = true;
+        genBtn.textContent = 'Generating...';
+        generateStatus.textContent = '';
+        try {
+          const res = await fetch('/api/generate', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+          });
+          const j = await res.json();
+          if (!res.ok) throw new Error(j.error || 'Generate failed');
+          generateStatus.textContent = `Generated ${j.topics ? j.topics.length : 0} topics`;
+          loadTopics();
+        } catch (err) {
+          generateStatus.textContent = 'Generation failed: ' + err.message;
+        } finally {
+          genBtn.disabled = false;
+          genBtn.textContent = 'Generate topics';
+          setTimeout(()=> generateStatus.textContent = '', 3500);
+        }
+      });
+
+      async function loadTopics(){
+        if (!USER_ID) return;
+        topicsList.innerHTML = 'Loading...';
+        try {
+          const res = await fetch('/api/topics?user_id=' + USER_ID);
+          const j = await res.json();
+          if (!res.ok) throw new Error(j.error || 'Failed to load topics');
+          const rows = j.topics || [];
+          if (!rows.length) {
+            topicsList.innerHTML = '<em class="muted">No topics yet. Generate some above.</em>';
+            return;
+          }
+          topicsList.innerHTML = '';
+          rows.forEach(t => topicsList.appendChild(renderTopic(t)));
+        } catch (err) {
+          topicsList.innerHTML = '<div class="muted">Error loading: ' + err.message + '</div>';
+        }
+      }
+
+      function renderTopic(t){
+        const wrapper = document.createElement('div');
+        wrapper.className = 'topic';
+        const title = document.createElement('h3');
+        title.textContent = t.title || 'Untitled';
+        const meta = document.createElement('div');
+        meta.className = 'meta';
+        meta.textContent = `${t.platform || 'platform'} — ${t.scheduled_date || 'unscheduled'}`;
+
+        const ta = document.createElement('textarea');
+        ta.className = 'postBody';
+        ta.value = t.content || '';
+        ta.placeholder = 'Edit post copy here...';
+
+        const controls = document.createElement('div');
+        controls.className = 'controls';
+
+        const uploadInput = document.createElement('input');
+        uploadInput.type = 'file';
+        uploadInput.className = 'uploader small';
+        uploadInput.title = 'Upload an image to attach';
+
+        const saveBtn = document.createElement('button');
+        saveBtn.className = 'small';
+        saveBtn.textContent = 'Save as Post';
+
+        const publishBtn = document.createElement('button');
+        publishBtn.className = 'small ghost';
+        publishBtn.textContent = 'Publish (simulate)';
+
+        const fileLabel = document.createElement('div');
+        fileLabel.className = 'muted';
+        fileLabel.style.marginTop = '6px';
+        fileLabel.textContent = '';
+
+        uploadInput.addEventListener('change', async () => {
+          if (!uploadInput.files[0]) return;
+          const fd = new FormData();
+          fd.append('file', uploadInput.files[0]);
+          fd.append('user_id', USER_ID);
+          fileLabel.textContent = 'Uploading...';
+          try {
+            const res = await fetch('/api/upload', { method:'POST', body: fd });
+            const j = await res.json();
+            if (!res.ok) throw new Error(j.error || 'Upload failed');
+            fileLabel.textContent = 'Uploaded: ' + j.url;
+          } catch (err) {
+            fileLabel.textContent = 'Upload error: ' + err.message;
+          }
+        });
+
+        saveBtn.addEventListener('click', async () => {
+          saveBtn.disabled = true; saveBtn.textContent = 'Saving...';
+          try {
+            const res = await fetch('/api/posts', {
+              method: 'POST', headers: {'Content-Type':'application/json'},
+              body: JSON.stringify({ topic_id: t.id, platform: t.platform, content: ta.value })
+            });
+            const j = await res.json();
+            if (!res.ok) throw new Error(j.error || 'Save failed');
+            alert('Saved post id: ' + j.post_id);
+          } catch (err) {
+            alert('Save error: ' + err.message);
+          } finally {
+            saveBtn.disabled = false; saveBtn.textContent = 'Save as Post';
+          }
+        });
+
+        publishBtn.addEventListener('click', async () => {
+          publishBtn.disabled = true; publishBtn.textContent = 'Publishing...';
+          try {
+            // create a post first
+            const r1 = await fetch('/api/posts', {
+              method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ topic_id: t.id, platform: t.platform, content: ta.value })
+            });
+            const p = await r1.json();
+            if (!r1.ok) throw new Error(p.error || 'Create post failed');
+            const r2 = await fetch('/api/publish', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ post_id: p.post_id })});
+            const rr = await r2.json();
+            if (!r2.ok) throw new Error(rr.error || 'Publish failed');
+            alert('Published at ' + rr.posted_at);
+            // optionally refresh topics to reflect status
+            loadTopics();
+          } catch (err) {
+            alert('Publish error: ' + err.message);
+          } finally {
+            publishBtn.disabled = false; publishBtn.textContent = 'Publish (simulate)';
+          }
+        });
+
+        controls.appendChild(uploadInput);
+        controls.appendChild(saveBtn);
+        controls.appendChild(publishBtn);
+
+        wrapper.appendChild(title);
+        wrapper.appendChild(meta);
+        wrapper.appendChild(ta);
+        wrapper.appendChild(controls);
+        wrapper.appendChild(fileLabel);
+        return wrapper;
+      }
+    })();
+  </script>
 </body>
 </html>
-
-// -----------------------------
-// FILE: public/style.css
-body { font-family: Arial, sans-serif; background:#f7f7fb; color:#111 }
-.container { max-width:900px; margin:24px auto; background:white; padding:18px; border-radius:8px; box-shadow:0 4px 14px rgba(0,0,0,0.06) }
-input, textarea, select { display:block; width:100%; margin:8px 0; padding:8px }
-button { padding:8px 12px; cursor:pointer }
-.topic { border:1px solid #eee; padding:10px; margin:8px 0; border-radius:6px }
-.topic h3 { margin:0 0 6px 0 }
-.topic textarea { height:80px }
-
-// -----------------------------
-// FILE: public/app.js
-(async function(){
-  const onboardForm = document.getElementById('onboardForm');
-  const userIdBox = document.getElementById('userIdBox');
-  const userIdSpan = document.getElementById('userId');
-  const genSection = document.getElementById('generate');A
-  const calendarSection = document.getElementById('calendar');
-  const topicsList = document.getElementById('topicsList');
-  const genBtn = document.getElementById('genBtn');
-  const freqInput = document.getElementById('freq');
-  const platformSelect = document.getElementById('platform');
-  const startDateInput = document.getElementById('startDate');
-
-  let USER_ID = localStorage.getItem('mvp_user_id');
-  if (USER_ID) {
-    userIdSpan.textContent = USER_ID;
-    userIdBox.style.display = 'block';
-    genSection.style.display = 'block';
-    calendarSection.style.display = 'block';
-    loadTopics();
-  }
-
-  onboardForm.addEventListener('submit', async (e)=>{
-    e.preventDefault();
-    const data = Object.fromEntries(new FormData(onboardForm).entries());
-    const resp = await fetch('/api/onboard', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(data) });
-    const j = await resp.json();
-    USER_ID = j.user_id;
-    localStorage.setItem('mvp_user_id', USER_ID);
-    userIdSpan.textContent = USER_ID;
-    userIdBox.style.display = 'block';
-    genSection.style.display = 'block';
-    calendarSection.style.display = 'block';
-  });
-
-  genBtn.addEventListener('click', async ()=>{
-    if (!USER_ID) return alert('save profile first');
-    const payload = { user_id: USER_ID, frequency: parseInt(freqInput.value||3,10), platform: platformSelect.value, start_date: startDateInput.value || undefined };
-    genBtn.disabled = true; genBtn.textContent = 'Generating...';
-    const resp = await fetch('/api/generate', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload) });
-    const j = await resp.json();
-    genBtn.disabled = false; genBtn.textContent = 'Generate';
-    alert('Generated ' + (j.topics ? j.topics.length : 0) + ' topics');
-    loadTopics();
-  });
-
-  async function loadTopics(){
-    topicsList.innerHTML = 'Loading...';
-    const resp = await fetch('/api/topics?user_id=' + USER_ID);
-    const j = await resp.json();
-    topicsList.innerHTML = '';
-    if (!j.topics || !j.topics.length) return topicsList.innerHTML = '<i>No topics yet. Generate some above.</i>';
-    j.topics.forEach(t => {
-      const el = document.createElement('div'); el.className = 'topic';
-      el.innerHTML = `<h3>${t.title} <small>(${t.platform} — ${t.scheduled_date || 'unscheduled'})</small></h3>`;
-      const ta = document.createElement('textarea'); ta.value = t.content || '';
-      const saveBtn = document.createElement('button'); saveBtn.textContent = 'Save as Post';
-      const uploadInput = document.createElement('input'); uploadInput.type = 'file';
-      const publishBtn = document.createElement('button'); publishBtn.textContent = 'Publish (simulate)';
-
-      saveBtn.onclick = async ()=>{
-        saveBtn.disabled = true; saveBtn.textContent = 'Saving...';
-        const body = { topic_id: t.id, platform: t.platform, content: ta.value };
-        const r = await fetch('/api/posts', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) });
-        const jj = await r.json();
-        saveBtn.disabled = false; saveBtn.textContent = 'Save as Post';
-        alert('Saved post id: ' + jj.post_id);
-      };
-
-      uploadInput.onchange = async ()=>{
-        if (!uploadInput.files[0]) return;
-        const fd = new FormData(); fd.append('file', uploadInput.files[0]); fd.append('user_id', USER_ID);
-        const r = await fetch('/api/upload', { method:'POST', body: fd });
-        const jj = await r.json();
-        alert('Uploaded: ' + jj.url);
-      };
-
-      publishBtn.onclick = async ()=>{
-        publishBtn.disabled = true; publishBtn.textContent = 'Publishing...';
-        // naive: create a post first
-        const r1 = await fetch('/api/posts', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ topic_id: t.id, platform: t.platform, content: ta.value }) });
-        const p = await r1.json();
-        const r2 = await fetch('/api/publish', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ post_id: p.post_id }) });
-        const rr = await r2.json();
-        publishBtn.disabled = false; publishBtn.textContent = 'Publish (simulate)';
-        alert('Published at ' + rr.posted_at);
-      };
-
-      el.appendChild(ta);
-      el.appendChild(uploadInput);
-      el.appendChild(saveBtn);
-      el.appendChild(document.createTextNode(' '));
-      el.appendChild(publishBtn);
-      topicsList.appendChild(el);
-    });
-  }
-})();
-
-// -----------------------------
-// FILE: README.md
-# Content Calendar MVP
-
-This repository contains a minimal, single-server MVP for a content calendar that:
-- Lets a user enter a short profile
-- Generates topical drafts (local generator or OpenAI if OPENAI_API_KEY is set)
-- Shows a simple calendar/list of topics
-- Allows editing, uploading media, saving posts, and "publishing" (simulated)
-
-## Run locally
-1. Install Node (v16+ recommended)
-2. `npm install`
-3. Optionally set `OPENAI_API_KEY` in your environment to enable real LLM generation.
-4. `npm start`
-5. Open `http://localhost:3000`
-
-Notes:
-- This is intentionally simple: social publishing is simulated. Integrating real platform publishing requires OAuth flows and platform-specific APIs (LinkedIn, X, Instagram) and permissions.
-- For production use: store tokens encrypted, add authentication, rate limits, queues for scheduled posts, and stronger validation.
-
-Enjoy — edit the code and iterate!
